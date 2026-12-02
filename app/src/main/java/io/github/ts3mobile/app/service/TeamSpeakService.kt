@@ -1,0 +1,867 @@
+package io.github.ts3mobile.app.service
+
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.os.Binder
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.os.SystemClock
+import androidx.core.content.ContextCompat
+import io.github.ts3mobile.app.R
+import io.github.ts3mobile.app.Ts3MobileApplication
+import io.github.ts3mobile.app.bookmarks.BookmarkChannelSelection
+import io.github.ts3mobile.app.bookmarks.ServerBookmark
+import io.github.ts3mobile.app.bookmarks.bookmarkContext
+import io.github.ts3mobile.app.chat.ChatConversationKey
+import io.github.ts3mobile.app.chat.ChatState
+import io.github.ts3mobile.app.chat.PokeRecipient
+import io.github.ts3mobile.app.chat.SessionChatController
+import io.github.ts3mobile.app.history.SuccessServerHistoryStore
+import io.github.ts3mobile.app.history.successServerHistoryStore
+import io.github.ts3mobile.app.identity.IdentityRepository
+import io.github.ts3mobile.app.settings.MicrophonePreferenceController
+import io.github.ts3mobile.app.settings.MicrophonePreferenceField
+import io.github.ts3mobile.app.settings.MicrophonePreferenceState
+import io.github.ts3mobile.app.settings.MicrophonePreferenceStatus
+import io.github.ts3mobile.app.settings.PlaybackPreferences
+import io.github.ts3mobile.app.settings.microphonePreferenceStore
+import io.github.ts3mobile.audio.opus.AudioDeviceRouter
+import io.github.ts3mobile.audio.opus.AudioRoutingState
+import io.github.ts3mobile.audio.opus.MicrophoneSettings
+import io.github.ts3mobile.audio.opus.OpusAudioPlayer
+import io.github.ts3mobile.audio.opus.OpusMicrophoneCapture
+import io.github.ts3mobile.audio.opus.PlaybackStatus
+import io.github.ts3mobile.protocol.ConnectionStatus
+import io.github.ts3mobile.protocol.ServerConfig
+import io.github.ts3mobile.protocol.SessionSnapshot
+import io.github.ts3mobile.protocol.Ts3SessionClient
+import io.github.ts3mobile.protocol.Ts3jSessionClient
+import io.github.ts3mobile.protocol.VoiceFrame
+import io.github.ts3mobile.protocol.VoiceTimingCollector
+import io.github.ts3mobile.protocol.sanitizedFailureTypes
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.mapNotNull
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+
+internal class TeamSpeakService : Service(), ConnectionCoordinatorHost {
+    override val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    override val sessionMutex = Mutex()
+    override val reconnectPolicy = ReconnectPolicy(jitterRatio = RECONNECT_JITTER_RATIO)
+    override val diagnosticsRecorder = DiagnosticsRecorder()
+    override val sessionGeneration = SessionGeneration()
+    override val mutableState = MutableStateFlow(TeamSpeakServiceState())
+    override val networkAvailable = MutableStateFlow(false)
+    private val state = mutableState.asStateFlow()
+    private val binder = SessionBinder()
+    private lateinit var chatController: SessionChatController
+    private lateinit var sessionControls: SessionControlsController
+    private lateinit var connectionCoordinator: ConnectionCoordinator
+
+    private lateinit var identities: IdentityRepository
+    private lateinit var audioPlayer: OpusAudioPlayer
+    private val captureRoutes = CaptureRouteTracker()
+    private val voiceTiming = VoiceTimingCollector()
+    private val floatingPttSpeakers = FloatingPttSpeakerActivity(SystemClock::elapsedRealtime)
+
+    @Volatile private var destroyed = false
+    private lateinit var microphoneController: MicrophoneController
+    private var connectedPtt: ConnectedPttPreparation? = null
+    private lateinit var microphonePreferences: MicrophonePreferenceController
+    private val microphoneTrial by lazy {
+        val scope = CoroutineScope(serviceScope.coroutineContext + Dispatchers.Main.immediate)
+        val trial =
+            MicrophoneTrial(scope, Dispatchers.IO) {
+                val capture = OpusMicrophoneCapture.localMeter(applicationContext)
+                capture.setInputRoute(audioRouter.preferredInputDevice(), audioRouter.isBluetoothCallActive())
+                LocalMicrophoneTrialSource(capture)
+            }
+        LocalMicrophoneTrial(scope, state, trial, microphoneController::isInputReleasedForTrial) {
+            checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        }
+    }
+    private var pendingModeRequestId = 0L
+    private lateinit var audioRouter: AudioDeviceRouter
+    private lateinit var audioDeviceReadout: AudioDeviceReadout
+    private lateinit var historyStore: SuccessServerHistoryStore
+
+    @Volatile private var audioDiagnostics: ServiceAudioDiagnostics? = null
+    private val audioDiagnosticsAttachment by lazy {
+        AudioDiagnosticsAttachment(
+            (application as Ts3MobileApplication).audioDiagnostics,
+            Dispatchers.Main.immediate,
+            { destroyed },
+        ) { repository ->
+            audioDiagnostics =
+                ServiceAudioDiagnostics(repository, serviceScope, mutableState, networkMonitor.state, audioPlayer) {
+                    voiceTiming.takeWindow(microphoneController.takeCaptureOverflow())
+                }
+        }
+    }
+    private lateinit var sessionDiagnostics: SessionDiagnostics
+    private lateinit var backgroundRuntime: BackgroundRuntimeController
+    private lateinit var notifications: SessionNotifications
+    private lateinit var pokeAlerts: PokeAlertObserver
+    private val chatNotificationRegistry = ChatNotificationRegistry(SystemClock::elapsedRealtime)
+    private lateinit var privateMessageAlerts: PrivateMessageAlertObserver
+    private lateinit var networkMonitor: DefaultNetworkMonitor
+
+    /** Re-checks request ownership on the main thread before teardown side effects. */
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var latestStartId = 0
+
+    override fun onCreate() {
+        super.onCreate()
+        val app = application as Ts3MobileApplication
+        sessionDiagnostics = SessionDiagnostics(applicationContext, serviceScope, app.sessionDiagnosticWriter)
+        sessionDiagnostics.start(state)
+        historyStore = successServerHistoryStore(applicationContext)
+        notifications =
+            SessionNotifications(this) { types ->
+                sessionDiagnostics.record(DiagnosticEventKind.FOREGROUND_TYPES, types.toLong())
+            }
+        identities = app.identities
+        chatController = SessionChatController(serviceScope, history = app.chatHistory)
+        sessionControls =
+            SessionControlsController(serviceScope, mutableState) {
+                checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) == android.content.pm.PackageManager.PERMISSION_GRANTED
+            }
+        val playbackStatus =
+            PlaybackStatusController(
+                mutableState,
+                { sessionDiagnostics.record(DiagnosticEventKind.PLAYBACK_FAILED) },
+                ::updateNotification,
+            )
+        audioPlayer =
+            OpusAudioPlayer(
+                applicationContext,
+                { microphoneController.invalidateRouting() },
+                { status ->
+                    audioRouter.setPlaybackActive(status == PlaybackStatus.PLAYING)
+                    playbackStatus.update(status)
+                },
+                { audioRouter.onBluetoothRouteLost() },
+                { audioRouter.prepareForPlayback() },
+            )
+        microphoneController =
+            MicrophoneController(
+                context = applicationContext,
+                scope = serviceScope,
+                state = mutableState,
+                diagnosticsRecorder = diagnosticsRecorder,
+                refreshDiagnostics = ::refreshDiagnostics,
+                updateForegroundType = ::updateForegroundType,
+                updateNotification = ::updateNotification,
+                conciseMessage = { conciseMessage(it) },
+                recordEvent = { sessionDiagnostics.record(it) },
+                trialInputReleased = { microphoneTrial.isInputReleased },
+            )
+        connectedPtt =
+            ConnectedPttPreparation(microphoneController, { !sessionGeneration.isDisconnectRequested }, floatingPttSpeakers) { ready ->
+                notifications.setPttPrepared(state.value, ready) { microphoneController.floatingPttInputReleased }
+            }
+        audioDeviceReadout = AudioDeviceReadout(applicationContext, serviceScope, mutableState, audioPlayer)
+        microphonePreferences =
+            MicrophonePreferenceController(serviceScope, microphonePreferenceStore(applicationContext)) { settings ->
+                // Queue every application, including UI edits, in the controller's
+                // publication order so an IO load cannot overtake a newer UI edit.
+                mainHandler.post { if (!destroyed) microphoneController.setSettings(settings) }
+            }
+        audioRouter = AudioDeviceRouter(applicationContext, ::onAudioRoutingChanged)
+        microphoneTrial.watchSession()
+        connectionCoordinator =
+            ConnectionCoordinator(
+                this, clockMs = SystemClock::elapsedRealtime, chat = chatController, identityGate = identities.gate,
+                sessionFactory = { Ts3jSessionClient(voiceTiming, resources.getBoolean(R.bool.channel_files_probe_enabled)) },
+            )
+        networkMonitor =
+            DefaultNetworkMonitor(applicationContext) { network ->
+                networkAvailable.value =
+                    when {
+                        network.isBlocked -> false
+                        network.isPending -> networkAvailable.value
+                        else -> network.isAvailable
+                    }
+                val kind =
+                    when {
+                        network.isBlocked -> DiagnosticEventKind.NETWORK_BLOCKED
+                        network.isPending -> DiagnosticEventKind.NETWORK_PENDING
+                        !network.isAvailable -> DiagnosticEventKind.NETWORK_UNAVAILABLE
+                        else -> DiagnosticEventKind.NETWORK_CHANGED
+                    }
+                sessionDiagnostics.record(kind, network.generation)
+                connectionCoordinator.onNetworkChanged(network)
+            }
+        networkMonitor.start()
+        backgroundRuntime =
+            BackgroundRuntimeController(
+                applicationContext,
+                serviceScope,
+                mutableState,
+                networkAvailable,
+                sessionGeneration,
+                { kind, code -> sessionDiagnostics.record(kind, code) },
+            )
+        backgroundRuntime.start()
+        audioDiagnosticsAttachment.start(serviceScope)
+        val playbackPreferences = (application as Ts3MobileApplication).playbackPreferences
+        serviceScope.launch {
+            playbackPreferences.state.mapNotNull { it.profile }.distinctUntilChanged().collect { profile ->
+                sessionMutex.withLock {
+                    if (!destroyed && playbackPreferences.state.value.profile == profile) audioPlayer.setReceiveDelayProfile(profile)
+                }
+            }
+        }
+        val pokeNotifications = PokeNotifications(applicationContext)
+        pokeAlerts = PokeAlertObserver(serviceScope, chatController.state, pokeNotifications::show, pokeNotifications::clear)
+        val privateMessageNotifications = PrivateMessageNotifications(applicationContext)
+        privateMessageAlerts =
+            PrivateMessageAlertObserver(
+                serviceScope, chatController.state, chatNotificationRegistry,
+                privateMessageNotifications::show, privateMessageNotifications::clear,
+            )
+        runCatching { audioRouter.watchDevices() }.onFailure { error ->
+            System.err.println("TS3_AUDIO: unable to list devices: ${error.sanitizedFailureTypes()}")
+        }
+    }
+
+    override fun onBind(intent: Intent?): IBinder = binder
+
+    override fun onStartCommand(
+        intent: Intent?,
+        flags: Int,
+        startId: Int,
+    ): Int {
+        latestStartId = startId
+        when (intent?.action) {
+            ACTION_CONNECT -> {
+                val config = intent.toServerConfig()
+                if (config == null) {
+                    if (mutableState.value.status.phase.allowsOfflineActions) {
+                        notifications.rejectStart(R.string.status_disconnected)
+                        stopSelfResult(startId)
+                    }
+                    return START_NOT_STICKY
+                }
+                val fromInvite = intent.getBooleanExtra(EXTRA_FROM_INVITE, false)
+                val requireIdle = fromInvite || intent.getBooleanExtra(EXTRA_REQUIRE_IDLE, false)
+                if (requireIdle && !mutableState.value.status.phase.allowsOfflineActions) return START_NOT_STICKY
+                if (!microphoneTrial.stop()) {
+                    notifications.rejectStart(R.string.microphone_trial_failed)
+                    mutableState.update { it.copy(statusMessage = UserMessage.MicrophoneTrialReleaseFailed) }
+                    stopSelfResult(startId)
+                    return START_NOT_STICKY
+                }
+                sessionDiagnostics.record(DiagnosticEventKind.CONNECT_REQUESTED)
+                if (connectionCoordinator.beginConnection(config, rememberEndpoint = !fromInvite)) {
+                    notifications.startConnecting(config.host)
+                } else {
+                    // A bound Service survives stopSelfResult; satisfy the promotion deadline
+                    // with a truthful maintenance notification, then remove it immediately.
+                    notifications.rejectStart(R.string.status_identity_maintenance)
+                    mutableState.update { it.copy(statusMessage = UserMessage.IdentityMaintenance) }
+                    stopSelfResult(startId)
+                }
+            }
+
+            ACTION_DISCONNECT -> {
+                microphoneTrial.stop()
+                sessionDiagnostics.record(DiagnosticEventKind.USER_DISCONNECT)
+                connectionCoordinator.requestDisconnect()
+                backgroundRuntime.releaseForDisconnect()
+            }
+            ACTION_MUTE_MICROPHONE -> microphoneController.setMode(MicrophoneMode.OFF)
+            ACTION_SET_PLAYBACK_MUTED -> {
+                applyPlaybackShortcut(intent.data?.schemeSpecificPart)
+                if (state.value.status.phase.allowsOfflineActions) stopSelfResult(startId)
+            }
+        }
+        return START_NOT_STICKY
+    }
+
+    /**
+     * The task was removed from the recents list.
+     *
+     * Only the fixed category is recorded here; the journal append is in-memory and
+     * the exit request is registered synchronously, so neither disk nor network
+     * blocks the main thread. The bounded exit itself runs on IO.
+     */
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        connectedPtt?.disarm()
+        sessionDiagnostics.record(DiagnosticEventKind.TASK_REMOVED)
+        connectionCoordinator.requestExit(ExitTrigger.TASK_REMOVED)
+        super.onTaskRemoved(rootIntent)
+    }
+
+    override fun onDestroy() {
+        connectedPtt?.disarm()
+        destroyed = true
+        notifications.suspendUpdates()
+        // A queued exit teardown must not touch a destroyed service.
+        mainHandler.removeCallbacksAndMessages(null)
+        // Destruction's asynchronous capture release outlives coordinator.close(). Keep
+        // process ownership until the final Android audio/notification cleanup completes.
+        val teardownOwner = identities.gate.beginConnection()
+        audioPlayer.close()
+        connectionCoordinator.close()
+        backgroundRuntime.close()
+        audioDiagnostics?.close()
+        audioDeviceReadout.close()
+        // A pending installation is bound to this service: waiters must fail instead of hanging.
+        audioDiagnosticsAttachment.failIfPending()
+        networkMonitor.close()
+        sessionDiagnostics.close()
+        sessionControls.close()
+        pokeAlerts.close()
+        privateMessageAlerts.close()
+        microphonePreferences.close()
+        microphoneTrial.stop()
+        microphoneController.closeAfterRelease {
+            mainHandler.post {
+                try {
+                    audioRouter.close()
+                    notifications.stop()
+                } finally {
+                    teardownOwner?.let(identities.gate::finishConnection)
+                }
+            }
+        }
+        serviceScope.cancel()
+        super.onDestroy()
+    }
+
+    override fun conciseMessage(error: Throwable): String {
+        var cursor: Throwable? = error
+        while (cursor != null) {
+            cursor.message?.takeIf(String::isNotBlank)?.let { return it.take(180) }
+            cursor = cursor.cause
+        }
+        return error::class.java.simpleName
+    }
+
+    override fun refreshDiagnostics() {
+        val snapshot = diagnosticsRecorder.snapshot()
+        mutableState.update { current -> current.copy(diagnostics = snapshot) }
+    }
+
+    override fun updateNotification() {
+        if (!destroyed) notifications.update { mutableState.value }
+    }
+
+    private fun updateForegroundType(includeMicrophone: Boolean) {
+        if (!destroyed) notifications.updateType({ mutableState.value }, includeMicrophone)
+    }
+
+    override fun onConnectionSucceeded(
+        config: ServerConfig,
+        rememberEndpoint: Boolean,
+    ) {
+        sessionDiagnostics.record(DiagnosticEventKind.CONNECTED)
+        if (!rememberEndpoint) return
+        serviceScope.launch {
+            try {
+                historyStore.recordSuccess(config.host, config.port)
+            } catch (error: Exception) {
+                if (error is CancellationException) throw error
+                sessionDiagnostics.record(DiagnosticEventKind.HISTORY_WRITE_FAILED)
+            }
+        }
+    }
+
+    override fun onConnectionAttempt(reconnecting: Boolean) {
+        sessionDiagnostics.record(
+            if (reconnecting) DiagnosticEventKind.RECONNECT_ATTEMPT else DiagnosticEventKind.CONNECTION_ATTEMPT,
+        )
+    }
+
+    override fun onManualConnectionStarted() = backgroundRuntime.startManualSession()
+
+    override fun onConnectionFailure(status: ConnectionStatus) = sessionDiagnostics.recordFailure(status)
+
+    override fun onTransportDisconnected() = sessionDiagnostics.record(DiagnosticEventKind.TRANSPORT_DISCONNECTED)
+
+    override fun onWatchExecutionGap(gapSeconds: Long) = sessionDiagnostics.record(DiagnosticEventKind.WATCH_EXECUTION_GAP, gapSeconds)
+
+    override fun resetParticipantGains() {
+        audioPlayer.replaceParticipantGains(emptyMap())
+    }
+
+    override fun resetMicrophoneForConnection() {
+        microphoneController.resetForConnection()
+    }
+
+    override suspend fun stopMicrophoneCapture() {
+        val trialReleased = microphoneTrial.stopAndAwait()
+        microphoneController.stopSerialized()
+        check(trialReleased) { "Local microphone test failed to release input" }
+    }
+
+    override suspend fun createIdentity(): String = identities.getOrCreateForConnection()
+
+    override fun startAudioRouting() {
+        audioRouter.start()
+    }
+
+    override fun stopAudioRouting() {
+        audioRouter.stop()
+    }
+
+    override fun applySelectedPlaybackMuted() {
+        audioPlayer.setMuted(mutableState.value.playbackMuted)
+    }
+
+    override suspend fun startPlayback() {
+        val profile =
+            try {
+                (application as Ts3MobileApplication).playbackPreferences.read()
+            } catch (_: java.io.IOException) {
+                System.err.println("TS3_AUDIO: receive delay preference unavailable; using default profile")
+                PlaybackPreferences.DEFAULT_PROFILE
+            }
+        if (destroyed) return
+        audioPlayer.start(profile)
+        if (!destroyed) audioDiagnostics?.sampleNow()
+    }
+
+    override fun stopPlayback() {
+        audioPlayer.stop()
+    }
+
+    override fun clearPlaybackMuted() {
+        audioPlayer.setMuted(false)
+    }
+
+    override fun attachMicrophoneTo(session: Ts3SessionClient) {
+        sessionControls.attach(session)
+        microphoneController.attachTo(session)
+    }
+
+    override fun stopMicrophoneImmediately() {
+        microphoneController.stopImmediately()
+    }
+
+    override fun invalidateFloatingPtt() {
+        val preparation = connectedPtt ?: return
+        microphoneController.disarmFloatingPtt()
+        mainHandler.post { if (!destroyed && !preparation.isValid) preparation.disarm() }
+    }
+
+    override fun reconcileMicrophone() {
+        microphoneController.reconcile()
+    }
+
+    override fun applyParticipantAudioSettings(snapshot: SessionSnapshot) {
+        val settings = mutableState.value.participantAudioSettings
+        audioPlayer.replaceParticipantGains(
+            snapshot.participants.associate { participant ->
+                participant.id to (settings[participant.audioControlKey()]?.gain ?: 1f)
+            },
+        )
+    }
+
+    override fun submitVoiceFrame(frame: VoiceFrame) {
+        audioPlayer.submit(frame)
+        floatingPttSpeakers.record(frame)
+    }
+
+    override fun removeForegroundNotification() {
+        backgroundRuntime.releaseForDisconnect()
+        notifications.stop()
+    }
+
+    override fun recordDiagnostic(
+        kind: DiagnosticEventKind,
+        code: Long,
+    ) {
+        sessionDiagnostics.record(kind, code)
+    }
+
+    /**
+     * The exit asked to remove the notification and stop the service.
+     *
+     * The exit token is re-checked here, on the main thread, in the same action
+     * that performs both side effects: a connect the main thread already processed
+     * (or a later exit) owns the service now, and an older exit whose teardown was
+     * still queued must not stop it. The newest start id is used, so a
+     * notification action that arrived in between keeps the service alive.
+     */
+    override fun finishExitOnMainThread(exitToken: Long) {
+        mainHandler.post {
+            if (!connectionCoordinator.isLatestExit(exitToken)) return@post
+            removeForegroundNotification()
+            stopSelfResult(latestStartId)
+        }
+    }
+
+    override fun finishTerminalOnMainThread(epoch: Long) {
+        mainHandler.post {
+            if (!sessionGeneration.isActive(epoch)) return@post
+            removeForegroundNotification()
+            stopSelfResult(latestStartId)
+        }
+    }
+
+    /**
+     * The bounded clone-limit recovery gave up. The epoch is re-checked on the main
+     * thread; the service keeps running so the explanation stays readable and the
+     * user can retry manually, and only the foreground notification is removed.
+     */
+    override fun removeForegroundNotificationOnMainThread(epoch: Long) {
+        mainHandler.post {
+            if (!sessionGeneration.isActive(epoch)) return@post
+            removeForegroundNotification()
+        }
+    }
+
+    override fun requestStopSelf() {
+        stopSelf()
+    }
+
+    private fun setParticipantMuted(
+        key: String,
+        muted: Boolean,
+    ) {
+        updateParticipantAudioSettings(key) { copy(muted = muted) }
+    }
+
+    private fun setParticipantVolume(
+        key: String,
+        volumePercent: Int,
+    ) {
+        updateParticipantAudioSettings(key) {
+            copy(volumePercent = volumePercent.coerceIn(0, MAX_PARTICIPANT_VOLUME_PERCENT))
+        }
+    }
+
+    private inline fun updateParticipantAudioSettings(
+        key: String,
+        transform: ParticipantAudioSettings.() -> ParticipantAudioSettings,
+    ) {
+        if (key.isBlank()) return
+        mutableState.update { current ->
+            val previous = current.participantAudioSettings[key] ?: ParticipantAudioSettings()
+            val updated = previous.transform()
+            if (updated == previous) return@update current
+            val settings = current.participantAudioSettings.toMutableMap()
+            if (updated == ParticipantAudioSettings()) {
+                settings.remove(key)
+            } else {
+                settings[key] = updated
+            }
+            current.copy(participantAudioSettings = settings)
+        }
+        applyParticipantAudioSettings(mutableState.value.snapshot)
+    }
+
+    private fun onAudioRoutingChanged(routing: AudioRoutingState) {
+        if (destroyed) return
+        if (routing.safetyMuted) {
+            audioPlayer.setMuted(true)
+            mutableState.update { it.copy(playbackMuted = true) }
+        }
+        audioPlayer.updateRouting(routing, audioRouter.preferredOutputDevice())
+        val input = audioRouter.preferredInputDevice()
+        captureRoutes.update(routing.selectedRouteId, input?.id)?.let { change ->
+            val call = routing.selectedRoute.bluetoothCall
+            if (change.inputChanged || call != mutableState.value.audioRouting.selectedRoute.bluetoothCall) {
+                microphoneController.setInputRoute(input, call)
+            } else {
+                microphoneController.invalidateRouting()
+            }
+            mainHandler.post { if (!destroyed) microphoneTrial.inputChanged() }
+        }
+        mutableState.update { it.copy(audioRouting = routing) }
+        updateNotification()
+    }
+
+    private fun setPlaybackMuted(
+        muted: Boolean,
+        acknowledgeSafetyMute: Boolean = false,
+    ) {
+        if (!muted && acknowledgeSafetyMute) audioRouter.acknowledgeSafetyMute()
+        val effectiveMute = muted || audioRouter.state.safetyMuted
+        audioPlayer.setMuted(effectiveMute)
+        mutableState.update { it.copy(playbackMuted = effectiveMute) }
+        updateNotification()
+    }
+
+    private fun applyPlaybackShortcut(id: String?) {
+        if (!destroyed && !sessionGeneration.isDisconnectRequested) {
+            notifications.consumePlaybackAction(id, state.value, audioRouter.state.safetyMuted)?.let { setPlaybackMuted(it) }
+        }
+    }
+
+    private fun Intent.toServerConfig(): ServerConfig? {
+        val host = getStringExtra(EXTRA_HOST) ?: return null
+        val nickname = getStringExtra(EXTRA_NICKNAME) ?: return null
+        return ServerConfig(
+            host = host,
+            port = getIntExtra(EXTRA_PORT, 9987),
+            nickname = nickname,
+            password = getStringExtra(EXTRA_PASSWORD).orEmpty(),
+            defaultChannelId = getIntExtra(EXTRA_DEFAULT_CHANNEL, 0).takeIf { it > 0 },
+            channelPassword = getStringExtra(EXTRA_CHANNEL_PASSWORD).orEmpty(),
+        )
+    }
+
+    inner class SessionBinder : Binder() {
+        internal val connectedPttPreparation: ConnectedPttPreparation? get() = connectedPtt
+
+        fun validateBookmarkSelection(
+            entry: ServerBookmark,
+            selection: BookmarkChannelSelection,
+        ): Boolean = state.value.bookmarkContext()?.accepts(entry, selection) == true
+
+        val microphonePreferenceState: StateFlow<MicrophonePreferenceState> get() = microphonePreferences.state
+        val microphoneLevels get() = microphoneController.levels
+        val chatState: StateFlow<ChatState> get() = chatController.state
+
+        fun submitChannelText() = chatController.submitChannel()
+
+        fun submitText() = chatController.submit()
+
+        fun poke(
+            recipient: PokeRecipient,
+            reason: String,
+        ) = chatController.poke(recipient, reason)
+
+        fun dismissPoke(id: Long) = chatController.dismissPoke(id)
+
+        fun openPrivateChat(clientId: Int) = chatController.openPrivate(clientId)
+
+        fun selectChat(key: ChatConversationKey) = chatController.select(key)
+
+        fun closeChat(key: ChatConversationKey) = chatController.closeConversation(key)
+
+        fun updateChatDraft(body: String) = chatController.updateDraft(body)
+
+        fun markChatVisibleThrough(sequence: Long) = chatController.markVisibleThrough(sequence)
+
+        fun markChatVisibleThrough(
+            key: ChatConversationKey,
+            sequence: Long,
+        ) = chatController.markVisibleThrough(key, sequence)
+
+        val state: StateFlow<TeamSpeakServiceState>
+            get() = this@TeamSpeakService.state
+
+        fun setAppVisible(visible: Boolean) {
+            microphoneTrial.setVisible(visible)
+            pokeAlerts.setAppVisible(visible)
+            privateMessageAlerts.setAppVisible(visible)
+            if (visible) refreshMicrophonePermission()
+            microphoneController.setAppVisible(visible)
+            if (visible) backgroundRuntime.refresh()
+        }
+
+        val microphoneTrialState: StateFlow<MicrophoneTrialState> get() = microphoneTrial.state
+
+        fun startMicrophoneTrial() {
+            val preferences = microphonePreferences.state.value
+            val phase = state.value.status.phase
+            if ((phase.allowsOfflineActions || !sessionGeneration.isDisconnectRequested) &&
+                preferences.status != MicrophonePreferenceStatus.LOADING
+            ) {
+                microphoneTrial.start(preferences.settings)
+            }
+        }
+
+        fun stopMicrophoneTrial() = microphoneTrial.stop()
+
+        fun consumeChatNotification(token: String) = chatNotificationRegistry.consume(token, chatController.state.value)
+
+        fun refreshMicrophonePermission() {
+            microphoneController.refreshPermission()
+            sessionControls.refreshPermission()
+        }
+
+        fun setKeepCpuAwake(enabled: Boolean) = backgroundRuntime.setKeepCpuAwake(enabled)
+
+        fun refreshBackgroundRuntime() = backgroundRuntime.refresh()
+
+        fun setPlaybackMuted(muted: Boolean) = this@TeamSpeakService.setPlaybackMuted(muted, acknowledgeSafetyMute = true)
+
+        fun setParticipantMuted(
+            key: String,
+            muted: Boolean,
+        ) {
+            this@TeamSpeakService.setParticipantMuted(key, muted)
+        }
+
+        fun setParticipantVolume(
+            key: String,
+            volumePercent: Int,
+        ) {
+            this@TeamSpeakService.setParticipantVolume(key, volumePercent)
+        }
+
+        fun selectAudioRoute(routeId: Int) {
+            audioRouter.selectRoute(routeId)
+        }
+
+        fun selectAudioInput(routeId: Int) {
+            audioRouter.selectInput(routeId)
+        }
+
+        fun resolveUserChannel(
+            clientId: Int,
+            expectedUid: String,
+        ): Int? =
+            if (mutableState.value.status.phase == io.github.ts3mobile.protocol.ConnectionPhase.CONNECTED) {
+                io.github.ts3mobile.app.discovery.resolveParticipantChannel(
+                    mutableState.value.snapshot,
+                    clientId,
+                    expectedUid,
+                )
+            } else {
+                null
+            }
+
+        fun setAway(
+            away: Boolean,
+            message: String,
+        ) = sessionControls.setAway(away, message)
+
+        fun retryPresence() = sessionControls.retryPresence()
+
+        fun setMicrophoneSettings(settings: MicrophoneSettings) = microphonePreferences.replace(settings)
+
+        fun editMicrophonePreference(
+            field: MicrophonePreferenceField,
+            settings: MicrophoneSettings,
+        ) = microphonePreferences.edit(
+            field,
+            settings,
+        )
+
+        fun commitMicrophonePreferences() = microphonePreferences.commit()
+
+        fun retryMicrophonePreferences() = microphonePreferences.retry()
+
+        fun resetMicrophonePreferences() = microphonePreferences.reset()
+
+        fun setMicrophoneMode(mode: MicrophoneMode) {
+            val requestId = ++pendingModeRequestId
+            if (mode == MicrophoneMode.OFF || microphoneTrial.isInputReleased) {
+                microphoneController.setMode(mode)
+                return
+            }
+            microphoneTrial.stop()
+            serviceScope.launch {
+                val released = microphoneTrial.stopAndAwait()
+                mainHandler.post {
+                    if (destroyed || requestId != pendingModeRequestId) return@post
+                    if (released) {
+                        microphoneController.setMode(mode)
+                    } else {
+                        mutableState.update { it.copy(microphoneError = UserMessage.MicrophoneTrialReleaseFailed) }
+                    }
+                }
+            }
+        }
+
+        fun setPushToTalkPressed(pressed: Boolean) {
+            microphoneController.setPushToTalkPressed(pressed)
+        }
+
+        fun releasePushToTalk() {
+            microphoneController.setPushToTalkPressed(false)
+        }
+
+        fun joinChannel(
+            channelId: Int,
+            password: String = "",
+            expectedConnectionToken: String? = null,
+        ) {
+            connectionCoordinator.joinChannel(channelId, password, expectedConnectionToken)
+        }
+
+        fun diagnosticSnapshot(): DiagnosticsSnapshot = diagnosticsRecorder.snapshot()
+
+        internal fun currentChannelFiles() = connectionCoordinator.currentChannelFiles()
+
+        internal fun currentServerImages(expectedToken: String) = connectionCoordinator.currentServerImages(expectedToken)
+
+        internal fun openChatAttachment(
+            token: String,
+            attempt: Long,
+            attachment: io.github.ts3mobile.protocol.ChannelAttachment,
+        ) = connectionCoordinator.openChatAttachment(token, attempt, attachment)
+
+        suspend fun redactedDiagnosticsJson(): String {
+            sessionDiagnostics.awaitReady()
+            audioDiagnosticsAttachment.awaitReady()
+            return sessionDiagnostics.export(diagnosticSnapshot(), audioDiagnostics?.export())
+        }
+
+        suspend fun markAudioIssue(): Boolean {
+            audioDiagnosticsAttachment.awaitReady()
+            return audioDiagnostics?.mark() == true
+        }
+
+        fun reportMicrophonePermissionDenied() {
+            microphoneController.reportPermissionDenied()
+        }
+    }
+
+    companion object {
+        private const val ACTION_CONNECT = "io.github.ts3mobile.action.CONNECT"
+        internal const val ACTION_DISCONNECT = "io.github.ts3mobile.action.DISCONNECT"
+        internal const val ACTION_MUTE_MICROPHONE = "io.github.ts3mobile.action.MUTE_MICROPHONE"
+        internal const val ACTION_SET_PLAYBACK_MUTED = "io.github.ts3mobile.action.SET_PLAYBACK_MUTED"
+        private const val MAX_PARTICIPANT_VOLUME_PERCENT = 200
+        private const val RECONNECT_JITTER_RATIO = 0.2
+        private const val EXTRA_HOST = "host"
+        private const val EXTRA_PORT = "port"
+        private const val EXTRA_NICKNAME = "nickname"
+        private const val EXTRA_PASSWORD = "password"
+        private const val EXTRA_DEFAULT_CHANNEL = "default_channel"
+        private const val EXTRA_CHANNEL_PASSWORD = "channel_password"
+        private const val EXTRA_FROM_INVITE = "from_invite"
+        private const val EXTRA_REQUIRE_IDLE = "require_idle"
+
+        fun connect(
+            context: Context,
+            config: ServerConfig,
+            fromInvite: Boolean = false,
+            requireIdle: Boolean = fromInvite,
+        ) {
+            ContextCompat.startForegroundService(context, connectionIntent(context, config, fromInvite, requireIdle))
+        }
+
+        internal fun connectionIntent(
+            context: Context,
+            config: ServerConfig,
+            fromInvite: Boolean = false,
+            requireIdle: Boolean = fromInvite,
+        ): Intent =
+            Intent(context, TeamSpeakService::class.java)
+                .setAction(ACTION_CONNECT)
+                .putExtra(EXTRA_HOST, config.host)
+                .putExtra(EXTRA_PORT, config.port)
+                .putExtra(EXTRA_NICKNAME, config.nickname)
+                .putExtra(EXTRA_PASSWORD, config.password)
+                .putExtra(EXTRA_DEFAULT_CHANNEL, config.defaultChannelId ?: 0)
+                .putExtra(EXTRA_CHANNEL_PASSWORD, config.channelPassword)
+                .putExtra(EXTRA_FROM_INVITE, fromInvite)
+                .putExtra(EXTRA_REQUIRE_IDLE, requireIdle)
+
+        fun disconnect(context: Context) {
+            context.startService(
+                Intent(context, TeamSpeakService::class.java).setAction(ACTION_DISCONNECT),
+            )
+        }
+    }
+}
